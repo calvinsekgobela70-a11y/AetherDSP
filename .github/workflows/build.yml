@@ -1,168 +1,150 @@
-name: Build signed app
+name: AetherDSP - Build ARM64 APK
+
 on:
-  pull_request:
-    branches:
-      - master
-  push:
-    branches:
-      - master
-    tags:
-      - v*
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: aetherdsp-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Build app
-    runs-on: ubuntu-latest
 
-    strategy:
-      matrix:
-        flavor: [Rootless, Root]
-        
+    name: AetherDSP ARM64 Build
+
+    runs-on: ubuntu-24.04
+
+    timeout-minutes: 60
+
     steps:
-      - id: flavor
-        uses: ASzc/change-string-case-action@v5
-        with:
-          string: ${{ matrix.flavor }}
-          
-      - name: Install packages
-        run: |
-          sudo apt update
-          sudo apt install rename
-    
-      - name: Clone repo
+
+      - name: Download AetherDSP source
         uses: actions/checkout@v4
         with:
-          submodules: true
+          submodules: recursive
+          persist-credentials: false
 
       - name: Validate Gradle Wrapper
-        uses: gradle/wrapper-validation-action@v3
+        uses: gradle/actions/wrapper-validation@v4
 
-      - name: Set up JDK 17
+      - name: Configure Java 17
         uses: actions/setup-java@v4
         with:
-          java-version: 17
-          distribution: adopt
+          distribution: temurin
+          java-version: '17'
 
-      - name: Build release app
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: gradle/gradle-command-action@v2
-        with:
-          arguments: assemble${{ matrix.flavor }}FullRelease
+      - name: Configure Android SDK
+        uses: android-actions/setup-android@v3
 
-      - name: Build preview app
-        if: "!startsWith(github.ref, 'refs/tags/')"
-        uses: gradle/gradle-command-action@v2
-        with:
-          arguments: assemble${{ matrix.flavor }}FullPreview
-          
-      - name: Declare preview build type
-        if: "!startsWith(github.ref, 'refs/tags/')"
+      - name: Install Android Build Tools
         run: |
-          set -x
-          echo "BUILD_TYPE=preview" >> $GITHUB_ENV
-          
-      - name: Declare release build type
-        if: startsWith(github.ref, 'refs/tags/')
-        run: |
-          set -x
-          echo "BUILD_TYPE=release" >> $GITHUB_ENV
-          
-      - name: Get tag name
-        if: startsWith(github.ref, 'refs/tags/')
-        run: |
-          set -x
-          echo "VERSION_TAG=${GITHUB_REF/refs\/tags\//}" >> $GITHUB_ENV
-       
-      - name: Sign APKs
-        uses: ilharp/sign-android-release@v2
-        with:
-          buildToolsVersion: 35.0.0
-          releaseDir: app/build/outputs/apk/${{ steps.flavor.outputs.lowercase }}Full/${{ env.BUILD_TYPE }}
-          signingKey: ${{ secrets.SIGNING_KEYSTORE }}
-          keyAlias: ${{ secrets.KEY_ALIAS }}
-          keyStorePassword: ${{ secrets.KEYSTORE_PASSWORD }}
-          keyPassword: ${{ secrets.KEY_PASSWORD }}
+          sdkmanager "build-tools;35.0.0"
 
-      - name: Rename build artifacts
+      - name: Configure Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare build environment
         run: |
-          set -e
-          ls -l app/build/outputs/apk/${{ steps.flavor.outputs.lowercase }}Full/${{ env.BUILD_TYPE }}
-          rename -v 's/-unsigned-signed//g' app/build/outputs/apk/${{ steps.flavor.outputs.lowercase }}Full/${{ env.BUILD_TYPE }}/*.apk
-          rm -f app/build/outputs/apk/${{ steps.flavor.outputs.lowercase }}Full/${{ env.BUILD_TYPE }}/*unsigned*.apk || true
-          ls -l app/build/outputs/apk/${{ steps.flavor.outputs.lowercase }}Full/${{ env.BUILD_TYPE }}
+          chmod +x gradlew
+          echo "AetherDSP Build Environment"
+          java -version
+          ./gradlew --version
+          df -h
 
-      - name: Upload build artifact (universal)
-        uses: actions/upload-artifact@v4
-        with:
-          name: "${{ matrix.flavor }}JamesDSP-universal-preview_apk"
-          path: app/build/outputs/apk/${{ steps.flavor.outputs.lowercase }}Full/${{ env.BUILD_TYPE }}/*universal-${{ env.BUILD_TYPE }}-signed.apk
+      - name: Compile Rootless DSP
+        run: |
+          ./gradlew :app:assembleRootlessFullPreview \
+          --no-daemon \
+          --stacktrace \
+          --max-workers=2
 
-      - name: Upload build artifact (x86)
+      - name: Locate generated APKs
+        run: |
+          find app/build/outputs/apk \
+          -type f -name "*.apk"
+
+      - name: Generate temporary signing key
+        run: |
+          keytool -genkeypair \
+          -keystore "$RUNNER_TEMP/aether-test.jks" \
+          -storepass android \
+          -keypass android \
+          -alias aethertest \
+          -keyalg RSA \
+          -keysize 2048 \
+          -validity 10000 \
+          -dname "CN=AetherDSP Test, O=AetherDSP, C=ZA"
+
+      - name: Select and sign ARM64 APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+
+          mkdir -p output
+
+          APK=$(find app/build/outputs/apk/rootlessFull/preview \
+            -type f \
+            -name "*arm64-v8a*.apk" \
+            -print -quit)
+
+          if [ -z "$APK" ]; then
+            echo "No ARM64 APK was generated."
+            exit 1
+          fi
+
+          echo "Selected APK: $APK"
+
+          "$TOOLS/zipalign" -f -P 16 4 \
+            "$APK" \
+            "$RUNNER_TEMP/aligned.apk"
+
+          "$TOOLS/apksigner" sign \
+            --ks "$RUNNER_TEMP/aether-test.jks" \
+            --ks-key-alias aethertest \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out output/AetherDSP-ARM64-Test.apk \
+            "$RUNNER_TEMP/aligned.apk"
+
+      - name: Verify APK signature
+        run: |
+          TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+
+          "$TOOLS/apksigner" verify \
+            --verbose \
+            --print-certs \
+            output/AetherDSP-ARM64-Test.apk
+
+      - name: Display APK information
+        run: |
+          TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+
+          "$TOOLS/aapt" dump badging \
+            output/AetherDSP-ARM64-Test.apk \
+            | grep -E "package:|sdkVersion:|targetSdkVersion:|native-code:"
+
+          ls -lh output/
+
+          sha256sum output/AetherDSP-ARM64-Test.apk
+
+      - name: Upload AetherDSP APK
         uses: actions/upload-artifact@v4
         with:
-          name: "${{ matrix.flavor }}JamesDSP-x86-preview_apk"
-          path: app/build/outputs/apk/${{ steps.flavor.outputs.lowercase }}Full/${{ env.BUILD_TYPE }}/*x86-${{ env.BUILD_TYPE }}-signed.apk
-          
-      - name: Upload build artifact (x86_64)
-        uses: actions/upload-artifact@v4
-        with:
-          name: "${{ matrix.flavor }}JamesDSP-x86_64-preview_apk"
-          path: app/build/outputs/apk/${{ steps.flavor.outputs.lowercase }}Full/${{ env.BUILD_TYPE }}/*x86_64-${{ env.BUILD_TYPE }}-signed.apk
-          
-      - name: Upload build artifact (armeabi-v7a)
-        uses: actions/upload-artifact@v4
-        with:
-          name: "${{ matrix.flavor }}JamesDSP-armeabi-v7a-preview_apk"
-          path: app/build/outputs/apk/${{ steps.flavor.outputs.lowercase }}Full/${{ env.BUILD_TYPE }}/*armeabi-v7a-${{ env.BUILD_TYPE }}-signed.apk
-               
-      - name: Upload build artifact (arm64-v8a)
-        uses: actions/upload-artifact@v4
-        with:
-          name: "${{ matrix.flavor }}JamesDSP-arm64-v8a-preview_apk"
-          path: app/build/outputs/apk/${{ steps.flavor.outputs.lowercase }}Full/${{ env.BUILD_TYPE }}/*arm64-v8a-${{ env.BUILD_TYPE }}-signed.apk
-       
-      - name: Deploy root flavor APKs to the server
-        if: ${{ steps.flavor.outputs.lowercase == 'root' && startsWith(github.ref, 'refs/tags/') && github.repository == 'timschneeb/RootlessJamesDSP' }}
-        uses: wlixcc/SFTP-Deploy-Action@v1.2.4
-        with:
-            username: 'tim'
-            server: 'srv1.timschneeberger.me'
-            ssh_private_key: ${{ secrets.DEPLOY_SSH_PRIVATE_KEY }} 
-            local_path: "app/build/outputs/apk/${{ steps.flavor.outputs.lowercase }}Full/${{ env.BUILD_TYPE }}/*universal-${{ env.BUILD_TYPE }}-signed.apk"
-            remote_path: '/srv/http/nightly.timschneeberger.me/jamesdsp-rootfull'
-            sftpArgs: '-o ConnectTimeout=5'
-       
-      - name: Changelog
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: ardalanamini/auto-changelog@v3
-        id: changelog
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          release-name: ${{ env.VERSION_TAG }}
-          mention-authors: false
-          mention-new-contributors: false
-          include-compare: true
-          
-      - name: Read changelog template
-        id: changelog_post
-        uses: andstor/file-reader-action@v1
-        with:
-          path: ".github/CHANGELOG_POSTFIX.md"
-          
-      - name: Create Release
-        if: startsWith(github.ref, 'refs/tags/') && github.repository == 'timschneeb/RootlessJamesDSP'
-        uses: softprops/action-gh-release@v1
-        with:
-          tag_name: ${{ env.VERSION_TAG }}
-          name: RootlessJamesDSP ${{ env.VERSION_TAG }}
-          body: "${{ steps.changelog.outputs.changelog }} &#x20; ${{ steps.changelog_post.outputs.contents }}"
-          #files: |
-          #   app/build/outputs/apk/rootlessFull/${{ env.BUILD_TYPE }}/*-signed.apk
-          draft: true
-          prerelease: false
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          name: AetherDSP-Kirin-ARM64
+          path: output/AetherDSP-ARM64-Test.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Build completed
+        run: |
+          echo "================================"
+          echo "AetherDSP build completed"
+          echo "Architecture: ARM64-v8a"
+          echo "Mode: Rootless"
+          echo "Signing: Temporary Test Key"
+          echo "================================"
