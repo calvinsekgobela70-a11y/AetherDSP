@@ -36,12 +36,46 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Configure Android SDK
-        uses: android-actions/setup-android@v3
+            - name: Configure Android SDK
+        shell: bash
+        run: |
+          set -e
+
+          echo "Using preinstalled Android SDK"
+
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+
+          test -d "$SDK"
+
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+          echo "$SDK/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+
+          echo "Available Android Build Tools:"
+          ls "$SDK/build-tools"
+
+          echo "Available Android platforms:"
+          ls "$SDK/platforms"
+
+          echo "sdk.dir=$SDK" > local.properties
 
       - name: Install Android Build Tools
+        shell: bash
         run: |
-          sdkmanager "build-tools;35.0.0"
+          set -e
+
+          TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+
+          if [ ! -x "$TOOLS/apksigner" ]; then
+            echo "Installing Android Build Tools..."
+            sdkmanager "build-tools;35.0.0"
+          else
+            echo "Android Build Tools already installed"
+          fi
+
+          "$TOOLS/apksigner" version
 
       - name: Configure Gradle
         uses: gradle/actions/setup-gradle@v4
