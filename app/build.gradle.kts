@@ -1,197 +1,584 @@
-name: AetherDSP ARM64 Builder
+// AetherDSP v0.2.1 Alpha
+// ARM64 Rootless Android DSP
+// Based on RootlessJamesDSP
 
-on:
-  workflow_dispatch:
-  push:
-    branches:
-      - master
-    paths:
-      - ".github/workflows/build.yml"
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("kotlin-kapt")
 
-permissions:
-  contents: read
+    id("com.google.devtools.ksp") version AndroidConfig.kspVersion
 
-concurrency:
-  group: aetherdsp-${{ github.ref }}
-  cancel-in-progress: true
+    id("dev.rikka.tools.refine") version AndroidConfig.rikkaRefineVersion
 
-jobs:
-  build:
-    name: Build AetherDSP v0.2 Alpha
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    id("org.jetbrains.kotlin.plugin.serialization") version "2.1.0"
+}
 
-    steps:
-      - name: Download source
-        uses: actions/checkout@v4
-        with:
-          submodules: recursive
-          persist-credentials: false
+android {
 
-      - name: Validate Gradle wrapper
-        uses: gradle/actions/wrapper-validation@v4
+    val supportedAbis = setOf("arm64-v8a")
 
-      - name: Setup Java 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
+    compileSdk = AndroidConfig.compileSdk
 
-      - name: Check Android SDK
-        shell: bash
-        run: |
-          set -e
-          echo "Checking Android SDK"
-          echo "$ANDROID_HOME"
-          test -d "$ANDROID_HOME"
-          ls "$ANDROID_HOME/build-tools"
-          ls "$ANDROID_HOME/platforms"
-          echo "sdk.dir=$ANDROID_HOME" > local.properties
+    namespace = "me.timschneeberger.rootlessjamesdsp"
 
-      - name: Prepare Android tools
-        shell: bash
-        run: |
-          set -e
-          TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+    project.setProperty(
+        "archivesBaseName",
+        "AetherDSP-v0.2.1-alpha"
+    )
 
-          if [ ! -x "$TOOLS/apksigner" ]; then
-            sdkmanager "build-tools;35.0.0"
-          fi
+    defaultConfig {
 
-          "$TOOLS/apksigner" version
+        targetSdk = AndroidConfig.targetSdk
 
-      - name: Prepare Gradle
-        shell: bash
-        run: |
-          chmod +x gradlew
-          ./gradlew --version
+        versionCode = 3
+        versionName = "0.2.1-alpha"
 
-      - name: Compile AetherDSP ARM64
-        shell: bash
-        run: |
-          ./gradlew :app:assembleRootlessFdroidPreview --no-daemon --stacktrace --max-workers=2
+        manifestPlaceholders["label"] = "AetherDSP"
 
-      - name: Find APK files
-        shell: bash
-        run: |
-          find app/build/outputs -name "*.apk"
+        manifestPlaceholders["crashlyticsCollectionEnabled"] = "false"
 
-      - name: Create temporary test signing key
-        shell: bash
-        run: |
-          keytool -genkeypair \
-            -keystore "$RUNNER_TEMP/test.jks" \
-            -storepass android \
-            -keypass android \
-            -alias aether \
-            -keyalg RSA \
-            -keysize 2048 \
-            -validity 10000 \
-            -dname "CN=AetherDSP Test"
+        testInstrumentationRunner =
+            "androidx.test.runner.AndroidJUnitRunner"
 
-      - name: Sign ARM64 APK
-        shell: bash
-        run: |
-          set -euo pipefail
+        buildConfigField(
+            "String",
+            "COMMIT_COUNT",
+            "\"${getCommitCount()}\""
+        )
 
-          TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+        buildConfigField(
+            "String",
+            "COMMIT_SHA",
+            "\"${getGitSha()}\""
+        )
 
-          mkdir -p output
+        buildConfigField(
+            "String",
+            "BUILD_TIME",
+            "\"${getBuildTime()}\""
+        )
 
-          APK=$(find app/build/outputs/apk \
-            -type f \
-            -name "*arm64-v8a*.apk" \
-            -print -quit)
+        buildConfigField(
+            "boolean",
+            "PREVIEW",
+            "false"
+        )
 
-          if [ -z "$APK" ]; then
-            echo "ARM64 APK not found"
-            exit 1
-          fi
+        buildConfigField(
+            "boolean",
+            "PLUGIN",
+            "false"
+        )
 
-          echo "Found APK: $APK"
+        // Native audio engine
 
-          "$TOOLS/zipalign" -f -P 16 4 \
-            "$APK" \
-            "$RUNNER_TEMP/aligned.apk"
+        externalNativeBuild {
 
-          "$TOOLS/apksigner" sign \
-            --ks "$RUNNER_TEMP/test.jks" \
-            --ks-key-alias aether \
-            --ks-pass pass:android \
-            --key-pass pass:android \
-            --out output/AetherDSP-v0.2.0-ARM64.apk \
-            "$RUNNER_TEMP/aligned.apk"
+            cmake {
 
-      - name: Verify APK signature
-        shell: bash
-        run: |
-          set -e
+                arguments.addAll(
+                    listOf(
+                        "-DANDROID_ARM_NEON=ON",
+                        "-DNO_CRASHLYTICS=1"
+                    )
+                )
 
-          TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+                cFlags.add(
+                    "-std=gnu11 " +
+                    "-Wno-incompatible-pointer-types " +
+                    "-Wno-implicit-int " +
+                    "-Wno-implicit-function-declaration"
+                )
+            }
+        }
 
-          "$TOOLS/apksigner" verify \
-            --verbose \
-            --print-certs \
-            output/AetherDSP-v0.2.0-ARM64.apk
+        // ARM64 architecture
 
-      - name: Verify application identity
-        shell: bash
-        run: |
-          set -e
+        ndk {
+            abiFilters += supportedAbis
+        }
+    }
 
-          TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+    // Build configurations
 
-          APK="output/AetherDSP-v0.2.0-ARM64.apk"
+    buildTypes {
 
-          "$TOOLS/aapt" dump badging "$APK" \
-            > "$RUNNER_TEMP/apk-info.txt"
+        getByName("debug") {
 
-          grep "^package:" "$RUNNER_TEMP/apk-info.txt"
+            applicationIdSuffix = ".debug"
 
-          grep "^application-label:" "$RUNNER_TEMP/apk-info.txt" || true
+            versionNameSuffix = "-${getCommitCount()}"
 
-          grep "^sdkVersion:" "$RUNNER_TEMP/apk-info.txt" || true
+            manifestPlaceholders[
+                "crashlyticsCollectionEnabled"
+            ] = "false"
+        }
 
-          grep "^targetSdkVersion:" "$RUNNER_TEMP/apk-info.txt" || true
+        getByName("release") {
 
-          grep "^native-code:" "$RUNNER_TEMP/apk-info.txt" || true
+            manifestPlaceholders[
+                "crashlyticsCollectionEnabled"
+            ] = "false"
 
-          if ! grep -Fq "package: name='com.aetherdsp.audio'" "$RUNNER_TEMP/apk-info.txt"; then
-            echo "Unexpected application ID"
-            exit 1
-          fi
+            isMinifyEnabled = false
 
-          echo "AetherDSP application ID confirmed"
+            isShrinkResources = false
 
-      - name: Generate APK information
-        shell: bash
-        run: |
-          set -e
+            signingConfig = signingConfigs.getByName("debug")
+        }
 
-          APK="output/AetherDSP-v0.2.0-ARM64.apk"
+        create("preview") {
 
-          echo "AetherDSP v0.2.0 Alpha"
+            initWith(getByName("release"))
 
-          ls -lh "$APK"
+            buildConfigField(
+                "boolean",
+                "PREVIEW",
+                "true"
+            )
 
-          sha256sum "$APK"
+            versionNameSuffix = "-${getCommitCount()}"
 
-          echo "## AetherDSP Build Report" >> "$GITHUB_STEP_SUMMARY"
+            matchingFallbacks.add("release")
 
-          echo "Version: 0.2.0 Alpha" >> "$GITHUB_STEP_SUMMARY"
+            manifestPlaceholders[
+                "crashlyticsCollectionEnabled"
+            ] = "false"
+        }
+    }
 
-          echo "Architecture: ARM64" >> "$GITHUB_STEP_SUMMARY"
+    // Product variants
 
-          echo "Variant: Rootless F-Droid Preview" >> "$GITHUB_STEP_SUMMARY"
+    flavorDimensions += "version"
+    flavorDimensions += "dependencies"
 
-          echo "Signing: Temporary test key" >> "$GITHUB_STEP_SUMMARY"
+    productFlavors {
 
-          echo "APK size: $(du -h "$APK" | cut -f1)" >> "$GITHUB_STEP_SUMMARY"
+        // Preferred lightweight dependency variant
 
-      - name: Upload AetherDSP APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: AetherDSP-v0.2.0-ARM64
-          path: output/AetherDSP-v0.2.0-ARM64.apk
-          if-no-files-found: error
-          retention-days: 14 
+        create("fdroid") {
+
+            dimension = "dependencies"
+
+            buildConfigField(
+                "boolean",
+                "FOSS_ONLY",
+                "true"
+            )
+        }
+
+        // Retained for source compatibility
+
+        create("full") {
+
+            dimension = "dependencies"
+
+            buildConfigField(
+                "boolean",
+                "FOSS_ONLY",
+                "false"
+            )
+        }
+
+        // AetherDSP Rootless Edition
+
+        create("rootless") {
+
+            dimension = "version"
+
+            applicationId = "com.aetherdsp.audio"
+
+            manifestPlaceholders["label"] = "AetherDSP"
+
+            minSdk = 29
+
+            buildConfigField(
+                "boolean",
+                "ROOTLESS",
+                "true"
+            )
+
+            buildConfigField(
+                "boolean",
+                "PLUGIN",
+                "false"
+            )
+        }
+
+        // Original root flavor
+
+        create("root") {
+
+            dimension = "version"
+
+            applicationId = "james.dsp"
+
+            manifestPlaceholders["label"] = "JamesDSP"
+
+            minSdk = 26
+
+            buildConfigField(
+                "boolean",
+                "ROOTLESS",
+                "false"
+            )
+
+            buildConfigField(
+                "boolean",
+                "PLUGIN",
+                "false"
+            )
+        }
+
+        // Original plugin flavor
+
+        create("plugin") {
+
+            dimension = "version"
+
+            minSdk = 26
+
+            buildConfigField(
+                "boolean",
+                "ROOTLESS",
+                "false"
+            )
+
+            buildConfigField(
+                "boolean",
+                "PLUGIN",
+                "true"
+            )
+        }
+    }
+
+    // Source directories
+
+    sourceSets {
+
+        getByName("debug").res.srcDirs(
+            "src/debug/res"
+        )
+    }
+
+    // ARM64-specific APK generation
+
+    splits {
+
+        abi {
+
+            isEnable = true
+
+            reset()
+
+            include("arm64-v8a")
+
+            isUniversalApk = false
+        }
+    }
+
+    // Android lint
+
+    lint {
+
+        abortOnError = false
+
+        checkReleaseBuilds = false
+
+        disable += "ObsoleteSdkInt"
+    }
+
+    // Java configuration
+
+    compileOptions {
+
+        sourceCompatibility = JavaVersion.VERSION_17
+
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    // Kotlin configuration
+
+    kotlinOptions {
+
+        jvmTarget = "17"
+    }
+
+    // Android build features
+
+    buildFeatures {
+
+        viewBinding = true
+
+        buildConfig = true
+
+        aidl = false
+
+        renderScript = false
+
+        shaders = false
+    }
+
+    // Native CMake configuration
+
+    externalNativeBuild {
+
+        cmake {
+
+            path = file("src/main/cpp/CMakeLists.txt")
+
+            version = "3.22.1"
+        }
+    }
+}
+
+dependencies {
+
+    // Kotlin
+
+    implementation(
+        "org.jetbrains.kotlin:kotlin-reflect:2.0.20"
+    )
+
+    implementation(
+        "org.jetbrains.kotlinx:kotlinx-coroutines-core:1.9.0"
+    )
+
+    implementation(
+        "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.1"
+    )
+
+    implementation(
+        "org.jetbrains.kotlinx:kotlinx-serialization-json:1.5.0"
+    )
+
+    // AndroidX
+
+    implementation(
+        "androidx.core:core-ktx:1.15.0"
+    )
+
+    implementation(
+        "androidx.appcompat:appcompat:1.7.0"
+    )
+
+    implementation(
+        "androidx.lifecycle:lifecycle-livedata-ktx:2.8.7"
+    )
+
+    implementation(
+        "androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7"
+    )
+
+    implementation(
+        "androidx.constraintlayout:constraintlayout:2.2.0"
+    )
+
+    implementation(
+        "androidx.recyclerview:recyclerview:1.3.2"
+    )
+
+    implementation(
+        "androidx.navigation:navigation-fragment-ktx:2.8.4"
+    )
+
+    implementation(
+        "androidx.navigation:navigation-ui-ktx:2.8.4"
+    )
+
+    implementation(
+        "androidx.preference:preference-ktx:1.2.1"
+    )
+
+    implementation(
+        "androidx.databinding:databinding-runtime:8.7.3"
+    )
+
+    implementation(
+        "androidx.work:work-runtime-ktx:2.10.0"
+    )
+
+    implementation(
+        "androidx.mediarouter:mediarouter:1.7.0"
+    )
+
+    // Material UI
+
+    implementation(
+        "com.google.android.material:material:1.9.0"
+    )
+
+    // Dependency injection
+
+    implementation(
+        "io.insert-koin:koin-android:3.3.3"
+    )
+
+    // Firebase dependencies
+    // Included only in the original Full variant
+
+    "fullImplementation"(
+        platform(
+            "com.google.firebase:firebase-bom:33.7.0"
+        )
+    )
+
+    "fullImplementation"(
+        "com.google.firebase:firebase-analytics-ktx"
+    )
+
+    "fullImplementation"(
+        "com.google.firebase:firebase-crashlytics-ktx"
+    )
+
+    "fullImplementation"(
+        "com.google.firebase:firebase-crashlytics-ndk"
+    )
+
+    // Web API compatibility
+
+    implementation(
+        "com.google.code.gson:gson:2.11.0"
+    )
+
+    implementation(
+        "com.squareup.retrofit2:retrofit:2.11.0"
+    )
+
+    implementation(
+        "com.squareup.retrofit2:converter-gson:2.11.0"
+    )
+
+    implementation(
+        "com.squareup.retrofit2:converter-scalars:2.9.0"
+    )
+
+    // Logging
+
+    implementation(
+        "com.jakewharton.timber:timber:5.0.1"
+    )
+
+    implementation(
+        "com.github.bastienpaulfr:Treessence:1.0.0"
+    )
+
+    // File handling
+
+    implementation(
+        "org.kamranzafar:jtar:2.3"
+    )
+
+    implementation(
+        "com.squareup.okio:okio:3.6.0"
+    )
+
+    // Room database
+
+    val roomVersion = "2.6.1"
+
+    implementation(
+        "androidx.room:room-runtime:$roomVersion"
+    )
+
+    ksp(
+        "androidx.room:room-compiler:$roomVersion"
+    )
+
+    implementation(
+        "androidx.room:room-ktx:$roomVersion"
+    )
+
+    // Live programmable DSP editor
+
+    implementation(
+        project(":codeview")
+    )
+
+    // Shizuku API
+
+    implementation(
+        "dev.rikka.shizuku:api:${AndroidConfig.shizukuVersion}"
+    )
+
+    implementation(
+        "dev.rikka.shizuku:provider:${AndroidConfig.shizukuVersion}"
+    )
+
+    // Backup file access
+
+    implementation(
+        "com.github.tachiyomiorg:unifile:17bec43"
+    )
+
+    // Root-specific dependencies
+
+    "rootImplementation"(
+        "com.github.topjohnwu.libsu:core:5.0.4"
+    )
+
+    // Existing platform compatibility libraries
+
+    implementation(
+        "dev.rikka.tools.refine:runtime:${AndroidConfig.rikkaRefineVersion}"
+    )
+
+    implementation(
+        "org.lsposed.hiddenapibypass:hiddenapibypass:4.3"
+    )
+
+    compileOnly(
+        project(":hidden-api-refined")
+    )
+
+    implementation(
+        project(":hidden-api-impl")
+    )
+
+    // Debug utilities
+
+    debugImplementation(
+        "com.squareup.leakcanary:leakcanary-android:2.10"
+    )
+
+    debugImplementation(
+        "com.plutolib:pluto:2.0.9"
+    )
+
+    "previewImplementation"(
+        "com.plutolib:pluto-no-op:2.0.9"
+    )
+
+    releaseImplementation(
+        "com.plutolib:pluto-no-op:2.0.9"
+    )
+
+    debugImplementation(
+        "com.plutolib.plugins:bundle-core:2.0.9"
+    )
+
+    "previewImplementation"(
+        "com.plutolib.plugins:bundle-core-no-op:2.0.9"
+    )
+
+    releaseImplementation(
+        "com.plutolib.plugins:bundle-core-no-op:2.0.9"
+    )
+
+    // Testing
+
+    testImplementation(
+        "junit:junit:4.13.2"
+    )
+
+    androidTestImplementation(
+        "androidx.test.ext:junit:1.2.1"
+    )
+
+    androidTestImplementation(
+        "androidx.test.espresso:espresso-core:3.6.1"
+    )
+}
+
+// End of AetherDSP application configuration
