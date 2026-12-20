@@ -1,118 +1,89 @@
-name: AetherDSP - Build ARM64 APK
+name: AetherDSP ARM64 Builder
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - master
+    paths:
+      - ".github/workflows/build.yml"
 
 permissions:
   contents: read
 
-concurrency:
-  group: aetherdsp-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   build:
-
-    name: AetherDSP ARM64 Build
-
+    name: Build AetherDSP
     runs-on: ubuntu-24.04
-
     timeout-minutes: 60
 
     steps:
-
-      - name: Download AetherDSP source
+      - name: Download source
         uses: actions/checkout@v4
         with:
           submodules: recursive
           persist-credentials: false
 
-      - name: Validate Gradle Wrapper
+      - name: Validate Gradle wrapper
         uses: gradle/actions/wrapper-validation@v4
 
-      - name: Configure Java 17
+      - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: "17"
 
-            - name: Configure Android SDK
+      - name: Check Android SDK
         shell: bash
         run: |
           set -e
+          echo "Checking Android SDK"
+          echo "$ANDROID_HOME"
+          test -d "$ANDROID_HOME"
+          ls "$ANDROID_HOME/build-tools"
+          ls "$ANDROID_HOME/platforms"
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
 
-          echo "Using preinstalled Android SDK"
-
-          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-
-          test -d "$SDK"
-
-          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
-
-          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
-          echo "$SDK/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
-
-          echo "Available Android Build Tools:"
-          ls "$SDK/build-tools"
-
-          echo "Available Android platforms:"
-          ls "$SDK/platforms"
-
-          echo "sdk.dir=$SDK" > local.properties
-
-      - name: Install Android Build Tools
+      - name: Prepare Android tools
         shell: bash
         run: |
           set -e
-
           TOOLS="$ANDROID_HOME/build-tools/35.0.0"
-
           if [ ! -x "$TOOLS/apksigner" ]; then
-            echo "Installing Android Build Tools..."
             sdkmanager "build-tools;35.0.0"
-          else
-            echo "Android Build Tools already installed"
           fi
-
           "$TOOLS/apksigner" version
 
-      - name: Configure Gradle
-        uses: gradle/actions/setup-gradle@v4
-
-      - name: Prepare build environment
+      - name: Prepare Gradle
+        shell: bash
         run: |
           chmod +x gradlew
-          echo "AetherDSP Build Environment"
-          java -version
           ./gradlew --version
-          df -h
 
       - name: Compile Rootless DSP
+        shell: bash
         run: |
-          ./gradlew :app:assembleRootlessFullPreview \
-          --no-daemon \
-          --stacktrace \
-          --max-workers=2
+          ./gradlew :app:assembleRootlessFullPreview --no-daemon --stacktrace --max-workers=2
 
-      - name: Locate generated APKs
+      - name: Find APK files
+        shell: bash
         run: |
-          find app/build/outputs/apk \
-          -type f -name "*.apk"
+          find app/build/outputs -name "*.apk"
 
-      - name: Generate temporary signing key
+      - name: Create test signing key
+        shell: bash
         run: |
           keytool -genkeypair \
-          -keystore "$RUNNER_TEMP/aether-test.jks" \
-          -storepass android \
-          -keypass android \
-          -alias aethertest \
-          -keyalg RSA \
-          -keysize 2048 \
-          -validity 10000 \
-          -dname "CN=AetherDSP Test, O=AetherDSP, C=ZA"
+            -keystore "$RUNNER_TEMP/test.jks" \
+            -storepass android \
+            -keypass android \
+            -alias aether \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=AetherDSP Test"
 
-      - name: Select and sign ARM64 APK
+      - name: Sign ARM64 APK
         shell: bash
         run: |
           set -euo pipefail
@@ -121,64 +92,42 @@ jobs:
 
           mkdir -p output
 
-          APK=$(find app/build/outputs/apk/rootlessFull/preview \
+          APK=$(find app/build/outputs/apk \
             -type f \
             -name "*arm64-v8a*.apk" \
             -print -quit)
 
           if [ -z "$APK" ]; then
-            echo "No ARM64 APK was generated."
+            echo "ARM64 APK not found"
             exit 1
           fi
 
-          echo "Selected APK: $APK"
+          echo "Found APK: $APK"
 
           "$TOOLS/zipalign" -f -P 16 4 \
             "$APK" \
             "$RUNNER_TEMP/aligned.apk"
 
           "$TOOLS/apksigner" sign \
-            --ks "$RUNNER_TEMP/aether-test.jks" \
-            --ks-key-alias aethertest \
+            --ks "$RUNNER_TEMP/test.jks" \
+            --ks-key-alias aether \
             --ks-pass pass:android \
             --key-pass pass:android \
-            --out output/AetherDSP-ARM64-Test.apk \
+            --out output/AetherDSP.apk \
             "$RUNNER_TEMP/aligned.apk"
 
-      - name: Verify APK signature
+      - name: Verify APK
+        shell: bash
         run: |
           TOOLS="$ANDROID_HOME/build-tools/35.0.0"
-
-          "$TOOLS/apksigner" verify \
-            --verbose \
-            --print-certs \
-            output/AetherDSP-ARM64-Test.apk
-
-      - name: Display APK information
-        run: |
-          TOOLS="$ANDROID_HOME/build-tools/35.0.0"
-
-          "$TOOLS/aapt" dump badging \
-            output/AetherDSP-ARM64-Test.apk \
-            | grep -E "package:|sdkVersion:|targetSdkVersion:|native-code:"
-
+          "$TOOLS/apksigner" verify --verbose output/AetherDSP.apk
           ls -lh output/
+          sha256sum output/AetherDSP.apk
 
-          sha256sum output/AetherDSP-ARM64-Test.apk
-
-      - name: Upload AetherDSP APK
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: AetherDSP-Kirin-ARM64
-          path: output/AetherDSP-ARM64-Test.apk
+          name: AetherDSP-ARM64
+          path: output/AetherDSP.apk
           if-no-files-found: error
           retention-days: 14
-
-      - name: Build completed
-        run: |
-          echo "================================"
-          echo "AetherDSP build completed"
-          echo "Architecture: ARM64-v8a"
-          echo "Mode: Rootless"
-          echo "Signing: Temporary Test Key"
-          echo "================================"
