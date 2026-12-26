@@ -16,8 +16,6 @@ plugins {
 
 android {
 
-    val supportedAbis = setOf("arm64-v8a")
-
     compileSdk = AndroidConfig.compileSdk
 
     namespace = "me.timschneeberger.rootlessjamesdsp"
@@ -91,12 +89,6 @@ android {
                     "-Wno-implicit-function-declaration"
                 )
             }
-        }
-
-        // ARM64 architecture
-
-        ndk {
-            abiFilters += supportedAbis
         }
     }
 
